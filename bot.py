@@ -1,5 +1,6 @@
 import logging
 import os
+from contextlib import asynccontextmanager
 from io import BytesIO
 from pathlib import Path
 from typing import Optional, Tuple
@@ -10,6 +11,8 @@ from dotenv import load_dotenv
 from PIL import Image, ImageOps
 from telegram import Update
 from telegram.error import TelegramError
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -70,9 +73,10 @@ _REMBG_AVAILABLE = False
 try:
     from rembg import new_session, remove
 
-    _REMBG_SESSION = new_session("u2net")
+    REMBG_MODEL = (os.getenv("REMBG_MODEL") or "u2netp").strip()
+    _REMBG_SESSION = new_session(REMBG_MODEL)
     _REMBG_AVAILABLE = True
-    logger.info("General subject detection enabled (rembg/u2net).")
+    logger.info("General subject detection enabled (rembg/%s).", REMBG_MODEL)
 except Exception:
     logger.exception(
         "Could not initialize rembg. The bot will use centered cropping."
@@ -485,31 +489,88 @@ async def handle_image(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # --------------------------------------------------
-# MAIN
+# WEBHOOK SERVER (Render Web Service)
 # --------------------------------------------------
 
-def main():
-    if not TEMPLATE_PATH.exists():
-        raise FileNotFoundError(f"Template not found: {TEMPLATE_PATH}")
+WEBHOOK_SECRET = (os.getenv("WEBHOOK_SECRET") or "").strip()
+WEBHOOK_URL = (os.getenv("WEBHOOK_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
+PORT = int(os.getenv("PORT", "10000"))
 
-    application = Application.builder().token(BOT_TOKEN).build()
+if not TEMPLATE_PATH.exists():
+    raise FileNotFoundError(f"Template not found: {TEMPLATE_PATH}")
 
-    application.add_handler(CommandHandler("start", start))
-    application.add_handler(CommandHandler("id", show_chat_id))
-    application.add_handler(CommandHandler("testgroup", test_group))
-    application.add_handler(
-        MessageHandler(
-            filters.PHOTO | filters.Document.IMAGE,
-            handle_image,
+telegram_app = Application.builder().token(BOT_TOKEN).build()
+telegram_app.add_handler(CommandHandler("start", start))
+telegram_app.add_handler(CommandHandler("id", show_chat_id))
+telegram_app.add_handler(CommandHandler("testgroup", test_group))
+telegram_app.add_handler(
+    MessageHandler(filters.PHOTO | filters.Document.IMAGE, handle_image)
+)
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    if not WEBHOOK_URL:
+        raise RuntimeError(
+            "WEBHOOK_URL is missing. Set it to your Render service URL, "
+            "for example https://your-service.onrender.com."
         )
-    )
+    if not WEBHOOK_SECRET:
+        raise RuntimeError(
+            "WEBHOOK_SECRET is missing. Set a random secret in Render Environment."
+        )
 
-    logger.info(
-        "Poster bot is running. Destination group: %s",
-        PRIVATE_GROUP_ID,
+    await telegram_app.initialize()
+    await telegram_app.start()
+    webhook_address = f"{WEBHOOK_URL}/telegram"
+    await telegram_app.bot.set_webhook(
+        url=webhook_address,
+        secret_token=WEBHOOK_SECRET,
+        allowed_updates=Update.ALL_TYPES,
+        drop_pending_updates=True,
     )
-    application.run_polling()
+    logger.info("Telegram webhook registered: %s", webhook_address)
+    logger.info("Poster bot started. Destination group: %s", PRIVATE_GROUP_ID)
+
+    try:
+        yield
+    finally:
+        await telegram_app.stop()
+        await telegram_app.shutdown()
+
+
+app = FastAPI(title="Telegram Poster Bot", lifespan=lifespan)
+
+
+@app.get("/")
+async def health_check():
+    return {"status": "ok", "service": "telegram-poster-bot"}
+
+
+@app.get("/health")
+async def health():
+    return {"status": "healthy"}
+
+
+@app.post("/telegram")
+async def telegram_webhook(request: Request):
+    supplied_secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+    if supplied_secret != WEBHOOK_SECRET:
+        raise HTTPException(status_code=403, detail="Invalid webhook secret")
+
+    try:
+        payload = await request.json()
+        update = Update.de_json(payload, telegram_app.bot)
+        await telegram_app.process_update(update)
+    except Exception:
+        logger.exception("Failed to process Telegram webhook update")
+        # Return 200 to avoid repeatedly retrying a malformed update.
+        return JSONResponse({"ok": False}, status_code=200)
+
+    return {"ok": True}
 
 
 if __name__ == "__main__":
-    main()
+    import uvicorn
+
+    uvicorn.run("bot:app", host="0.0.0.0", port=PORT)
