@@ -10,11 +10,13 @@ from typing import Optional, Tuple
 import cv2
 import numpy as np
 from dotenv import load_dotenv
-from PIL import Image, ImageOps
-from telegram import Update
-from telegram.error import TelegramError
+from PIL import Image, ImageOps, UnidentifiedImageError
+
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
+
+from telegram import Update
+from telegram.error import TelegramError
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -23,15 +25,16 @@ from telegram.ext import (
     filters,
 )
 
-# --------------------------------------------------
+
+# ==================================================
 # CONFIGURATION
-# --------------------------------------------------
+# ==================================================
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 
 BOT_TOKEN = (os.getenv("BOT_TOKEN") or "").strip()
-_group_id = (os.getenv("PRIVATE_GROUP_ID") or "").strip()
+GROUP_ID_TEXT = (os.getenv("PRIVATE_GROUP_ID") or "").strip()
 
 TEMPLATE_PATH = Path(
     os.getenv("TEMPLATE_PATH", "poster_template.png").strip()
@@ -40,80 +43,180 @@ TEMPLATE_PATH = Path(
 if not TEMPLATE_PATH.is_absolute():
     TEMPLATE_PATH = BASE_DIR / TEMPLATE_PATH
 
+WEBHOOK_SECRET = (
+    os.getenv("WEBHOOK_SECRET") or ""
+).strip()
+
+WEBHOOK_URL = (
+    os.getenv("WEBHOOK_URL")
+    or os.getenv("RENDER_EXTERNAL_URL")
+    or ""
+).strip().rstrip("/")
+
+PORT = int(os.getenv("PORT", "10000"))
+
+# Keep image memory usage manageable.
+MAX_IMAGE_SIDE = 1600
+DETECTION_MAX_SIDE = 640
+
+# Only one expensive poster operation at a time.
+poster_lock = asyncio.Lock()
+
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN is missing.")
 
-if not _group_id:
+if not GROUP_ID_TEXT:
     raise RuntimeError("PRIVATE_GROUP_ID is missing.")
 
 try:
-    PRIVATE_GROUP_ID = int(_group_id)
+    PRIVATE_GROUP_ID = int(GROUP_ID_TEXT)
 except ValueError as exc:
     raise RuntimeError(
         "PRIVATE_GROUP_ID must be a numeric Telegram chat ID."
     ) from exc
+
+if not TEMPLATE_PATH.exists():
+    raise FileNotFoundError(
+        f"Poster template not found: {TEMPLATE_PATH}"
+    )
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
 
-logger = logging.getLogger(__name__)
-
-# --------------------------------------------------
-# GENERAL SUBJECT DETECTION
-# --------------------------------------------------
-
-_REMBG_SESSION = None
-_REMBG_AVAILABLE = False
-
-try:
-    from rembg import new_session, remove
-
-    REMBG_MODEL = (
-        os.getenv("REMBG_MODEL") or "u2netp"
-    ).strip()
-
-    _REMBG_SESSION = new_session(REMBG_MODEL)
-    _REMBG_AVAILABLE = True
-
-    logger.info(
-        "General subject detection enabled (rembg/%s).",
-        REMBG_MODEL,
-    )
-
-except Exception:
-    logger.exception(
-        "Could not initialize rembg. Using centered cropping."
-    )
+logger = logging.getLogger("poster-bot")
 
 
-def get_subject_bbox(
+# ==================================================
+# IMAGE LOADING AND RESIZING
+# ==================================================
+
+def load_photo(photo_bytes: bytes) -> Image.Image:
+    """
+    Open an image, correct its orientation and reduce its dimensions.
+    This helps prevent large source photos from consuming excessive RAM.
+    """
+
+    if not photo_bytes:
+        raise ValueError("The received image is empty.")
+
+    with Image.open(BytesIO(photo_bytes)) as source:
+        source = ImageOps.exif_transpose(source)
+        source.thumbnail(
+            (MAX_IMAGE_SIDE, MAX_IMAGE_SIDE),
+            Image.Resampling.LANCZOS,
+        )
+        photo = source.convert("RGB")
+
+    if photo.width < 2 or photo.height < 2:
+        raise ValueError("The received image has invalid dimensions.")
+
+    return photo
+
+
+# ==================================================
+# LIGHTWEIGHT FOREGROUND DETECTION
+# ==================================================
+
+def detect_subject_bbox(
     photo: Image.Image,
 ) -> Optional[Tuple[int, int, int, int]]:
+    """
+    Estimate the foreground subject with OpenCV GrabCut.
 
-    if not _REMBG_AVAILABLE:
-        return None
+    This is a lightweight heuristic, not an AI object detector.
+    It works best when the main subject is reasonably separated
+    from the background.
+    """
 
     try:
-        source = BytesIO()
-        photo.convert("RGB").save(source, format="PNG")
+        original_width, original_height = photo.size
 
-        mask_bytes = remove(
-            source.getvalue(),
-            session=_REMBG_SESSION,
-            only_mask=True,
+        detection = photo.copy()
+        detection.thumbnail(
+            (DETECTION_MAX_SIDE, DETECTION_MAX_SIDE),
+            Image.Resampling.LANCZOS,
         )
 
-        mask = Image.open(
-            BytesIO(mask_bytes)
-        ).convert("L")
+        image = cv2.cvtColor(
+            np.asarray(detection),
+            cv2.COLOR_RGB2BGR,
+        )
 
-        mask_array = np.asarray(mask)
+        height, width = image.shape[:2]
 
-        foreground = (
-            mask_array > 48
+        if width < 40 or height < 40:
+            return None
+
+        mask = np.zeros(
+            (height, width),
+            dtype=np.uint8,
+        )
+
+        # A small outer border is considered background.
+        border_x = max(2, int(width * 0.035))
+        border_y = max(2, int(height * 0.035))
+
+        mask[:, :] = cv2.GC_PR_BGD
+
+        mask[:border_y, :] = cv2.GC_BGD
+        mask[-border_y:, :] = cv2.GC_BGD
+        mask[:, :border_x] = cv2.GC_BGD
+        mask[:, -border_x:] = cv2.GC_BGD
+
+        # Most of the interior is treated as probable foreground.
+        inner_left = border_x
+        inner_top = border_y
+        inner_width = width - 2 * border_x
+        inner_height = height - 2 * border_y
+
+        rect = (
+            inner_left,
+            inner_top,
+            inner_width,
+            inner_height,
+        )
+
+        background_model = np.zeros(
+            (1, 65),
+            dtype=np.float64,
+        )
+
+        foreground_model = np.zeros(
+            (1, 65),
+            dtype=np.float64,
+        )
+
+        cv2.grabCut(
+            image,
+            mask,
+            rect,
+            background_model,
+            foreground_model,
+            3,
+            cv2.GC_INIT_WITH_RECT,
+        )
+
+        foreground = np.where(
+            (mask == cv2.GC_FGD)
+            | (mask == cv2.GC_PR_FGD),
+            255,
+            0,
         ).astype(np.uint8)
+
+        # Remove tiny isolated regions.
+        kernel = np.ones(
+            (3, 3),
+            dtype=np.uint8,
+        )
+
+        foreground = cv2.morphologyEx(
+            foreground,
+            cv2.MORPH_OPEN,
+            kernel,
+            iterations=1,
+        )
 
         count, labels, stats, _ = (
             cv2.connectedComponentsWithStats(
@@ -125,21 +228,23 @@ def get_subject_bbox(
         if count <= 1:
             return None
 
-        image_area = photo.width * photo.height
-        min_area = max(100, int(image_area * 0.001))
+        minimum_area = max(
+            30,
+            int(width * height * 0.015),
+        )
 
         candidates = []
 
         for index in range(1, count):
-            x, y, width, height, area = stats[index]
+            x, y, w, h, area = stats[index]
 
-            if area >= min_area:
+            if area >= minimum_area:
                 candidates.append(
                     (
                         int(x),
                         int(y),
-                        int(x + width),
-                        int(y + height),
+                        int(x + w),
+                        int(y + h),
                         int(area),
                     )
                 )
@@ -147,23 +252,43 @@ def get_subject_bbox(
         if not candidates:
             return None
 
-        x1, y1, x2, y2, _ = max(
+        # Select the largest foreground region.
+        x1, y1, x2, y2, area = max(
             candidates,
             key=lambda item: item[4],
         )
 
-        return x1, y1, x2, y2
+        # Reject a detection that covers almost the whole image.
+        if area > width * height * 0.96:
+            logger.info(
+                "Foreground detection covered nearly the entire image."
+            )
+            return None
+
+        scale_x = original_width / width
+        scale_y = original_height / height
+
+        bbox = (
+            max(0, int(x1 * scale_x)),
+            max(0, int(y1 * scale_y)),
+            min(original_width, int(x2 * scale_x)),
+            min(original_height, int(y2 * scale_y)),
+        )
+
+        logger.info("OpenCV foreground estimate: %s", bbox)
+
+        return bbox
 
     except Exception:
         logger.exception(
-            "Subject segmentation failed. Using centered crop."
+            "OpenCV foreground detection failed; using centered crop."
         )
         return None
 
 
-# --------------------------------------------------
+# ==================================================
 # TEMPLATE OPENING
-# --------------------------------------------------
+# ==================================================
 
 def get_portrait_window(template: Image.Image):
 
@@ -184,8 +309,7 @@ def get_portrait_window(template: Image.Image):
 
     if count <= 1:
         raise RuntimeError(
-            "No transparent portrait opening found. "
-            "The template must contain a transparent photo opening."
+            "No transparent portrait opening found in the template."
         )
 
     largest_label = 1 + int(
@@ -200,7 +324,7 @@ def get_portrait_window(template: Image.Image):
 
     if len(xs) == 0:
         raise RuntimeError(
-            "The transparent portrait opening is empty."
+            "The portrait opening is empty."
         )
 
     bounds = (
@@ -210,15 +334,12 @@ def get_portrait_window(template: Image.Image):
         int(ys.max()) + 1,
     )
 
-    return bounds, Image.fromarray(
-        opening_mask,
-        mode="L",
-    )
+    return bounds, Image.fromarray(opening_mask, mode="L")
 
 
-# --------------------------------------------------
-# SUBJECT-AWARE CROP
-# --------------------------------------------------
+# ==================================================
+# SUBJECT-AWARE CROPPING
+# ==================================================
 
 def crop_around_subject(
     photo: Image.Image,
@@ -230,9 +351,13 @@ def crop_around_subject(
     target_width, target_height = target_size
 
     image_width, image_height = photo.size
-    target_ratio = target_width / target_height
+
+    target_ratio = (
+        target_width / target_height
+    )
 
     if subject_bbox:
+
         x1, y1, x2, y2 = subject_bbox
 
         subject_width = max(1, x2 - x1)
@@ -254,18 +379,25 @@ def crop_around_subject(
             needed_height * target_ratio,
         )
 
-        crop_height = crop_width / target_ratio
+        crop_height = (
+            crop_width / target_ratio
+        )
 
     else:
+
         center_x = image_width / 2
         center_y = image_height / 2
 
         crop_width = image_width
-        crop_height = crop_width / target_ratio
+        crop_height = (
+            crop_width / target_ratio
+        )
 
         if crop_height > image_height:
             crop_height = image_height
-            crop_width = crop_height * target_ratio
+            crop_width = (
+                crop_height * target_ratio
+            )
 
     max_crop_width = min(
         image_width,
@@ -311,25 +443,25 @@ def crop_around_subject(
     )
 
 
-# --------------------------------------------------
+# ==================================================
 # CREATE POSTER
-# --------------------------------------------------
+# ==================================================
 
 def create_poster(photo_bytes: bytes) -> BytesIO:
 
-    logger.info("Opening poster template and source image...")
+    logger.info("Starting lightweight poster generation.")
+
+    photo = load_photo(photo_bytes)
+
+    logger.info(
+        "Source image prepared: %s x %s",
+        photo.width,
+        photo.height,
+    )
 
     template = Image.open(
         TEMPLATE_PATH
     ).convert("RGBA")
-
-    photo = Image.open(
-        BytesIO(photo_bytes)
-    )
-
-    photo = ImageOps.exif_transpose(
-        photo
-    ).convert("RGB")
 
     (x1, y1, x2, y2), opening_mask = (
         get_portrait_window(template)
@@ -341,22 +473,18 @@ def create_poster(photo_bytes: bytes) -> BytesIO:
     )
 
     logger.info(
-        "Portrait opening detected: %s",
-        target_size,
+        "Portrait opening: %s x %s",
+        target_size[0],
+        target_size[1],
     )
 
-    logger.info("Detecting main image subject...")
-
-    subject_bbox = get_subject_bbox(photo)
+    subject_bbox = detect_subject_bbox(photo)
 
     if subject_bbox:
-        logger.info(
-            "Main foreground subject detected: %s",
-            subject_bbox,
-        )
+        logger.info("Using detected subject for cropping.")
     else:
         logger.info(
-            "No subject mask available; using centered crop."
+            "No reliable subject detected; using centered crop."
         )
 
     fitted_photo = crop_around_subject(
@@ -365,6 +493,7 @@ def create_poster(photo_bytes: bytes) -> BytesIO:
         subject_bbox=subject_bbox,
     )
 
+    # Place the photo at the exact template coordinates.
     photo_layer = Image.new(
         "RGBA",
         template.size,
@@ -376,7 +505,7 @@ def create_poster(photo_bytes: bytes) -> BytesIO:
         (x1, y1),
     )
 
-    # Fade the lower portrait edge.
+    # Preserve the original lower-edge cyan fade.
     opening_array = np.asarray(
         opening_mask,
         dtype=np.float32,
@@ -426,7 +555,7 @@ def create_poster(photo_bytes: bytes) -> BytesIO:
         )
     )
 
-    logger.info("Combining photo with poster template...")
+    logger.info("Compositing poster layers.")
 
     result = Image.alpha_composite(
         photo_layer,
@@ -449,31 +578,33 @@ def create_poster(photo_bytes: bytes) -> BytesIO:
     final_image.save(
         output,
         format="JPEG",
-        quality=95,
+        quality=90,
         optimize=True,
     )
 
     output.seek(0)
     output.name = "poster.jpg"
 
-    logger.info("Poster generation finished.")
+    logger.info("Poster generation completed.")
 
     return output
 
 
-# --------------------------------------------------
-# COMMANDS
-# --------------------------------------------------
+# ==================================================
+# TELEGRAM COMMANDS
+# ==================================================
 
 async def start(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
 ):
 
-    if update.effective_message:
-        await update.effective_message.reply_text(
-            "Welcome! Send me a photo and I'll create a poster for you. "
-            
+    message = update.effective_message
+
+    if message:
+        await message.reply_text(
+            "Welcome! Send me a photo and I'll place its "
+            "main subject inside the left frame of the poster."
         )
 
 
@@ -501,6 +632,7 @@ async def test_group(
         return
 
     try:
+
         sent = await context.bot.send_message(
             chat_id=PRIVATE_GROUP_ID,
             text=(
@@ -515,18 +647,18 @@ async def test_group(
         )
 
     except TelegramError as exc:
-        logger.exception("Configured group test failed")
+
+        logger.exception("Group test failed.")
 
         await message.reply_text(
-            "Group test failed.\n\n"
-            f"Telegram error: {type(exc).__name__}: {exc}\n\n"
-            "Check the group ID and bot permissions."
+            "Group test failed.\n"
+            f"{type(exc).__name__}: {exc}"
         )
 
 
-# --------------------------------------------------
-# SEND ORIGINAL IMAGE TO PRIVATE GROUP
-# --------------------------------------------------
+# ==================================================
+# FORWARD ORIGINAL IMAGE TO PRIVATE GROUP
+# ==================================================
 
 async def send_original_to_group(
     message,
@@ -535,90 +667,75 @@ async def send_original_to_group(
 ):
 
     try:
+
         await context.bot.forward_message(
             chat_id=PRIVATE_GROUP_ID,
             from_chat_id=message.chat_id,
             message_id=message.message_id,
         )
 
-        logger.info(
-            "Original message forwarded to group %s",
-            PRIVATE_GROUP_ID,
-        )
+        logger.info("Original image forwarded to group.")
 
         return True, "forwarded"
 
     except TelegramError as forward_error:
+
         logger.warning(
-            "forward_message failed: %s",
+            "Forward failed: %s",
             forward_error,
         )
 
     try:
+
         await context.bot.copy_message(
             chat_id=PRIVATE_GROUP_ID,
             from_chat_id=message.chat_id,
             message_id=message.message_id,
         )
 
-        logger.info(
-            "Original message copied to group %s",
-            PRIVATE_GROUP_ID,
-        )
+        logger.info("Original image copied to group.")
 
         return True, "copied"
 
     except TelegramError as copy_error:
+
         logger.warning(
-            "copy_message failed: %s",
+            "Copy failed: %s",
             copy_error,
         )
 
     try:
+
         raw_file = BytesIO(photo_bytes)
-        raw_file.name = "original_image"
+        raw_file.name = "original_image.jpg"
 
         if message.document and message.document.file_name:
             raw_file.name = message.document.file_name
-        elif message.photo:
-            raw_file.name = "original_photo.jpg"
 
         await context.bot.send_document(
             chat_id=PRIVATE_GROUP_ID,
             document=raw_file,
-            caption=(
-                "Original image received by the poster bot.\n"
-                f"Sender ID: "
-                f"{message.from_user.id if message.from_user else 'unknown'}"
-            ),
+            caption="Original image received by the poster bot.",
         )
 
-        logger.info(
-            "Original image uploaded to group %s",
-            PRIVATE_GROUP_ID,
-        )
+        logger.info("Original image uploaded to group.")
 
         return True, "uploaded as file"
 
     except TelegramError as upload_error:
 
-        logger.exception(
-            "All methods failed sending original image."
-        )
+        logger.exception("All original delivery methods failed.")
 
         return False, (
-            f"forward_message: "
-            f"{type(forward_error).__name__}: {forward_error}\n"
-            f"copy_message: "
-            f"{type(copy_error).__name__}: {copy_error}\n"
-            f"send_document: "
-            f"{type(upload_error).__name__}: {upload_error}"
+            f"Forward: {forward_error}\n"
+            f"Copy: {copy_error}\n"
+            f"Upload: {upload_error}"
         )
 
 
-# --------------------------------------------------
-# HANDLE USER IMAGE
-# --------------------------------------------------
+# ==================================================
+# HANDLE IMAGE
+# ==================================================
 
 async def handle_image(
     update: Update,
@@ -631,15 +748,18 @@ async def handle_image(
         return
 
     try:
+
         logger.info(
-            "New image received from chat %s",
+            "Image received from chat %s.",
             message.chat_id,
         )
 
         if message.photo:
+
             telegram_file = await message.photo[-1].get_file()
 
         elif message.document:
+
             mime_type = (
                 message.document.mime_type or ""
             ).lower()
@@ -653,25 +773,24 @@ async def handle_image(
             telegram_file = await message.document.get_file()
 
         else:
+
             await message.reply_text(
                 "Please send a photo."
             )
             return
 
-        logger.info("Downloading image from Telegram...")
+        logger.info("Downloading source image.")
 
         photo_bytes = bytes(
             await telegram_file.download_as_bytearray()
         )
 
         logger.info(
-            "Image downloaded successfully. Size: %s bytes",
+            "Image downloaded: %s bytes.",
             len(photo_bytes),
         )
 
-        # Forward original image to private group.
-        logger.info("Sending original image to private group...")
-
+        # Preserve the original image in the private group.
         sent_to_group, group_method = (
             await send_original_to_group(
                 message,
@@ -680,17 +799,19 @@ async def handle_image(
             )
         )
 
-        # Generate poster without blocking the webhook event loop.
-        logger.info("Starting poster generation in background thread...")
+        # Serialize poster processing to limit peak memory usage.
+        logger.info("Waiting for poster processing slot.")
 
-        poster = await asyncio.to_thread(
-            create_poster,
-            photo_bytes,
-        )
+        async with poster_lock:
 
-        logger.info(
-            "Poster generation completed. Sending to Telegram..."
-        )
+            logger.info("Poster processing slot acquired.")
+
+            poster = await asyncio.to_thread(
+                create_poster,
+                photo_bytes,
+            )
+
+        logger.info("Sending finished poster to user.")
 
         await message.reply_photo(
             photo=poster,
@@ -701,59 +822,40 @@ async def handle_image(
             pool_timeout=30,
         )
 
-        logger.info("Poster successfully sent to user.")
+        logger.info("Poster delivered successfully.")
 
-        if sent_to_group:
-            logger.info(
-                "Original image  using %s",
-                group_method,
-            )
+        if not sent_to_group:
 
-        else:
             await message.reply_text(
-                "Your poster was created,  "
-                "the original image .\n\n"
-                f"Telegram details:\n{group_method}\n\n"
-                "Run /testgroup to check the bot's group access."
+                "Your poster was created, but the original "
+                "image could not be sent to the private group.\n"
+                f"Details: {group_method}"
             )
+
+    except (UnidentifiedImageError, OSError, ValueError) as exc:
+
+        logger.exception("Invalid or unreadable image.")
+
+        await message.reply_text(
+            "I couldn't read that image. Please try another image."
+        )
 
     except Exception:
+
         logger.exception("Image processing failed.")
 
         try:
             await message.reply_text(
-                "Sorry, something went wrong while creating "
-                "your poster. Please try again later."
+                "Sorry, I couldn't create your poster. "
+                "Please try again later."
             )
         except TelegramError:
-            logger.exception(
-                "Could not send the error message to the user."
-            )
+            logger.exception("Could not send failure message.")
 
 
-# --------------------------------------------------
-# WEBHOOK SERVER (RENDER)
-# --------------------------------------------------
-
-WEBHOOK_SECRET = (
-    os.getenv("WEBHOOK_SECRET") or ""
-).strip()
-
-WEBHOOK_URL = (
-    os.getenv("WEBHOOK_URL")
-    or os.getenv("RENDER_EXTERNAL_URL")
-    or ""
-).strip().rstrip("/")
-
-PORT = int(
-    os.getenv("PORT", "10000")
-)
-
-if not TEMPLATE_PATH.exists():
-    raise FileNotFoundError(
-        f"Template not found: {TEMPLATE_PATH}"
-    )
-
+# ==================================================
+# TELEGRAM APPLICATION
+# ==================================================
 
 telegram_app = (
     Application.builder()
@@ -781,33 +883,29 @@ telegram_app.add_handler(
 )
 
 
-# --------------------------------------------------
-# FASTAPI LIFESPAN
-# --------------------------------------------------
+# ==================================================
+# FASTAPI WEBHOOK SERVER
+# ==================================================
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
 
     if not WEBHOOK_URL:
         raise RuntimeError(
-            "WEBHOOK_URL is missing. "
-            "Set it to your Render service URL."
+            "WEBHOOK_URL or RENDER_EXTERNAL_URL is missing."
         )
 
     if not WEBHOOK_SECRET:
         raise RuntimeError(
-            "WEBHOOK_SECRET is missing. "
-            "Set a random secret in Render Environment."
+            "WEBHOOK_SECRET is missing."
         )
 
-    logger.info("Initializing Telegram application...")
+    logger.info("Starting Telegram application.")
 
     await telegram_app.initialize()
     await telegram_app.start()
 
-    webhook_address = (
-        f"{WEBHOOK_URL}/telegram"
-    )
+    webhook_address = f"{WEBHOOK_URL}/telegram"
 
     await telegram_app.bot.set_webhook(
         url=webhook_address,
@@ -817,12 +915,12 @@ async def lifespan(_: FastAPI):
     )
 
     logger.info(
-        "Telegram webhook registered: %s",
+        "Webhook registered: %s",
         webhook_address,
     )
 
     logger.info(
-        "Poster bot started. Destination group: %s",
+        "Poster bot is running. Destination group: %s",
         PRIVATE_GROUP_ID,
     )
 
@@ -830,18 +928,15 @@ async def lifespan(_: FastAPI):
         yield
 
     finally:
-        logger.info("Shutting down Telegram application...")
+
+        logger.info("Stopping Telegram application.")
 
         await telegram_app.stop()
         await telegram_app.shutdown()
 
 
-# --------------------------------------------------
-# FASTAPI APP
-# --------------------------------------------------
-
 app = FastAPI(
-    title="Telegram Poster Bot",
+    title="Lightweight Telegram Poster Bot",
     lifespan=lifespan,
 )
 
@@ -878,6 +973,7 @@ async def telegram_webhook(request: Request):
         )
 
     try:
+
         payload = await request.json()
 
         update = Update.de_json(
@@ -888,9 +984,8 @@ async def telegram_webhook(request: Request):
         await telegram_app.process_update(update)
 
     except Exception:
-        logger.exception(
-            "Failed to process Telegram webhook update."
-        )
+
+        logger.exception("Webhook update processing failed.")
 
         return JSONResponse(
             {"ok": False},
@@ -900,16 +995,17 @@ async def telegram_webhook(request: Request):
     return {"ok": True}
 
 
-# --------------------------------------------------
+# ==================================================
 # START SERVER
-# --------------------------------------------------
+# ==================================================
 
 if __name__ == "__main__":
 
     import uvicorn
 
     uvicorn.run(
-        "bot:app",
+        app,
         host="0.0.0.0",
         port=PORT,
+        workers=1,
     )
