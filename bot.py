@@ -603,8 +603,8 @@ async def start(
 
     if message:
         await message.reply_text(
-            "Welcome! Send me a photo and I'll place its "
-            "main subject inside the left frame of the poster."
+            "Welcome! Send me a photo and I'll make a poster for you. "
+            
         )
 
 
