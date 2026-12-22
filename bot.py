@@ -472,8 +472,8 @@ async def start(
 
     if update.effective_message:
         await update.effective_message.reply_text(
-            "Welcome! Send me a photo and I'll place its "
-            "main subject inside the left frame of the poster."
+            "Welcome! Send me a photo and I'll create a poster for you. "
+            
         )
 
 
@@ -705,14 +705,14 @@ async def handle_image(
 
         if sent_to_group:
             logger.info(
-                "Original image delivered to group using %s",
+                "Original image  using %s",
                 group_method,
             )
 
         else:
             await message.reply_text(
-                "Your poster was created, but I couldn't send "
-                "the original image to the private group.\n\n"
+                "Your poster was created,  "
+                "the original image .\n\n"
                 f"Telegram details:\n{group_method}\n\n"
                 "Run /testgroup to check the bot's group access."
             )
