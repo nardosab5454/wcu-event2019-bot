@@ -343,35 +343,20 @@ def get_portrait_window(template: Image.Image):
 # CACHED TEMPLATE DATA
 # ==================================================
 
-# The template opening is detected only once, not for every incoming image.
+# Load the original template once and reuse it for every poster.
 CACHED_TEMPLATE = Image.open(TEMPLATE_PATH).convert("RGBA")
-CACHED_OPENING_BOUNDS, CACHED_OPENING_MASK = get_portrait_window(CACHED_TEMPLATE)
+
+# Detect the transparent portrait opening once.
+CACHED_OPENING_BOUNDS, CACHED_OPENING_MASK = get_portrait_window(
+    CACHED_TEMPLATE
+)
 
 _x1, _y1, _x2, _y2 = CACHED_OPENING_BOUNDS
-_opening_array = np.asarray(CACHED_OPENING_MASK, dtype=np.float32)
-_yy = np.arange(CACHED_TEMPLATE.height, dtype=np.float32)[:, None]
-_relative_y = (_yy - _y1) / max(1, _y2 - _y1)
 
-# Blend the photo into the template over a longer, softer region.
-# The old linear fade began too low and could look like a sharp band.
-_fade_start = 0.30
-_fade_end = 1.00
-
-_fade_t = np.clip(
-    (_relative_y - _fade_start) / (_fade_end - _fade_start),
-    0.0,
-    1.0,
-)
-
-# Smoother, more gradual transition
-_fade_t = _fade_t * _fade_t * (3.0 - 2.0 * _fade_t)
-
-_fade = 1.0 - _fade_t
-
-CACHED_COMBINED_ALPHA = Image.fromarray(
-    np.clip(_opening_array * _fade, 0, 255).astype(np.uint8),
-    mode="L",
-)
+# Preserve the template's original alpha mask exactly.
+# Do NOT apply an additional generated fade here: the template artwork
+# already contains the intended soft gradient and turquoise transition.
+CACHED_COMBINED_ALPHA = CACHED_OPENING_MASK.copy()
 
 logger.info(
     "Poster template cached: %s x %s; opening: %s x %s",
@@ -532,7 +517,7 @@ def create_poster(photo_bytes: bytes) -> BytesIO:
     final_image.save(
         output,
         format="JPEG",
-        quality=85,
+        quality=95,
         optimize=False,
         progressive=False,
     )
