@@ -2,6 +2,7 @@
 import asyncio
 import logging
 import os
+import time
 from contextlib import asynccontextmanager
 from io import BytesIO
 from pathlib import Path
@@ -56,7 +57,7 @@ WEBHOOK_URL = (
 PORT = int(os.getenv("PORT", "10000"))
 
 # Keep image memory usage manageable.
-MAX_IMAGE_SIDE = 1600
+MAX_IMAGE_SIDE = 1280
 DETECTION_MAX_SIDE = 640
 
 # Only one expensive poster operation at a time.
@@ -105,7 +106,7 @@ def load_photo(photo_bytes: bytes) -> Image.Image:
         source = ImageOps.exif_transpose(source)
         source.thumbnail(
             (MAX_IMAGE_SIDE, MAX_IMAGE_SIDE),
-            Image.Resampling.LANCZOS,
+            Image.Resampling.BILINEAR,
         )
         photo = source.convert("RGB")
 
@@ -337,6 +338,44 @@ def get_portrait_window(template: Image.Image):
     return bounds, Image.fromarray(opening_mask, mode="L")
 
 
+
+# ==================================================
+# CACHED TEMPLATE DATA
+# ==================================================
+
+# The template opening is detected only once, not for every incoming image.
+CACHED_TEMPLATE = Image.open(TEMPLATE_PATH).convert("RGBA")
+CACHED_OPENING_BOUNDS, CACHED_OPENING_MASK = get_portrait_window(CACHED_TEMPLATE)
+
+_x1, _y1, _x2, _y2 = CACHED_OPENING_BOUNDS
+_opening_array = np.asarray(CACHED_OPENING_MASK, dtype=np.float32)
+_yy = np.arange(CACHED_TEMPLATE.height, dtype=np.float32)[:, None]
+_relative_y = (_yy - _y1) / max(1, _y2 - _y1)
+
+_fade_start = 0.68
+_fade_end = 0.98
+_fade = np.clip(
+    (_fade_end - _relative_y) / (_fade_end - _fade_start),
+    0.0,
+    1.0,
+)
+_fade = np.where(_relative_y <= _fade_start, 1.0, _fade)
+_fade = np.where(_relative_y >= _fade_end, 0.0, _fade)
+
+CACHED_COMBINED_ALPHA = Image.fromarray(
+    np.clip(_opening_array * _fade, 0, 255).astype(np.uint8),
+    mode="L",
+)
+
+logger.info(
+    "Poster template cached: %s x %s; opening: %s x %s",
+    CACHED_TEMPLATE.width,
+    CACHED_TEMPLATE.height,
+    _x2 - _x1,
+    _y2 - _y1,
+)
+
+
 # ==================================================
 # SUBJECT-AWARE CROPPING
 # ==================================================
@@ -439,7 +478,7 @@ def crop_around_subject(
 
     return cropped.resize(
         target_size,
-        Image.Resampling.LANCZOS,
+        Image.Resampling.BILINEAR,
     )
 
 
@@ -448,10 +487,14 @@ def crop_around_subject(
 # ==================================================
 
 def create_poster(photo_bytes: bytes) -> BytesIO:
+    """Create a poster using cached template data and a fast center crop."""
 
-    logger.info("Starting lightweight poster generation.")
-
+    started_at = time.perf_counter()
+    logger.info("Starting fast poster generation.")
     photo = load_photo(photo_bytes)
+
+    x1, y1, x2, y2 = CACHED_OPENING_BOUNDS
+    target_size = (x2 - x1, y2 - y1)
 
     logger.info(
         "Source image prepared: %s x %s",
@@ -459,134 +502,38 @@ def create_poster(photo_bytes: bytes) -> BytesIO:
         photo.height,
     )
 
-    template = Image.open(
-        TEMPLATE_PATH
-    ).convert("RGBA")
-
-    (x1, y1, x2, y2), opening_mask = (
-        get_portrait_window(template)
-    )
-
-    target_size = (
-        x2 - x1,
-        y2 - y1,
-    )
-
-    logger.info(
-        "Portrait opening: %s x %s",
-        target_size[0],
-        target_size[1],
-    )
-
-    subject_bbox = detect_subject_bbox(photo)
-
-    if subject_bbox:
-        logger.info("Using detected subject for cropping.")
-    else:
-        logger.info(
-            "No reliable subject detected; using centered crop."
-        )
-
+    # No GrabCut/AI segmentation: this avoids the long CPU delay.
     fitted_photo = crop_around_subject(
         photo,
         target_size,
-        subject_bbox=subject_bbox,
+        subject_bbox=None,
+        margin=0.18,
     )
 
-    # Place the photo at the exact template coordinates.
     photo_layer = Image.new(
         "RGBA",
-        template.size,
+        CACHED_TEMPLATE.size,
         (0, 0, 0, 0),
     )
+    photo_layer.paste(fitted_photo.convert("RGBA"), (x1, y1))
+    photo_layer.putalpha(CACHED_COMBINED_ALPHA)
 
-    photo_layer.paste(
-        fitted_photo.convert("RGBA"),
-        (x1, y1),
-    )
-
-    # Preserve the original lower-edge cyan fade.
-    opening_array = np.asarray(
-        opening_mask,
-        dtype=np.float32,
-    )
-
-    fade_start = 0.68
-    fade_end = 0.98
-
-    yy = np.arange(
-        template.height,
-        dtype=np.float32,
-    )[:, None]
-
-    relative_y = (
-        (yy - y1) / max(1, y2 - y1)
-    )
-
-    fade = np.clip(
-        (fade_end - relative_y)
-        / (fade_end - fade_start),
-        0.0,
-        1.0,
-    )
-
-    fade = np.where(
-        relative_y <= fade_start,
-        1.0,
-        fade,
-    )
-
-    fade = np.where(
-        relative_y >= fade_end,
-        0.0,
-        fade,
-    )
-
-    combined_alpha = np.clip(
-        opening_array * fade,
-        0,
-        255,
-    ).astype(np.uint8)
-
-    photo_layer.putalpha(
-        Image.fromarray(
-            combined_alpha,
-            mode="L",
-        )
-    )
-
-    logger.info("Compositing poster layers.")
-
-    result = Image.alpha_composite(
-        photo_layer,
-        template,
-    )
-
-    background = Image.new(
-        "RGBA",
-        result.size,
-        (255, 255, 255, 255),
-    )
-
-    final_image = Image.alpha_composite(
-        background,
-        result,
-    ).convert("RGB")
+    result = Image.alpha_composite(photo_layer, CACHED_TEMPLATE)
+    final_image = result.convert("RGB")
 
     output = BytesIO()
-
+    # optimize=False avoids the extra CPU time spent optimizing JPEG tables.
     final_image.save(
         output,
         format="JPEG",
-        quality=90,
-        optimize=True,
+        quality=85,
+        optimize=False,
+        progressive=False,
     )
-
     output.seek(0)
     output.name = "poster.jpg"
 
-    logger.info("Poster generation completed.")
-
+    logger.info("Poster generation completed in %.2f seconds.", time.perf_counter() - started_at)
     return output
 
 
