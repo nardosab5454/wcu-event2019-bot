@@ -354,18 +354,18 @@ _relative_y = (_yy - _y1) / max(1, _y2 - _y1)
 
 # Blend the photo into the template over a longer, softer region.
 # The old linear fade began too low and could look like a sharp band.
-_fade_start = 0.46
+_fade_start = 0.30
 _fade_end = 1.00
 
-# Normalize the fade position to 0..1.
 _fade_t = np.clip(
     (_relative_y - _fade_start) / (_fade_end - _fade_start),
     0.0,
     1.0,
 )
 
-# Smoothstep easing: gradual start and gradual finish (no abrupt slope).
+# Smoother, more gradual transition
 _fade_t = _fade_t * _fade_t * (3.0 - 2.0 * _fade_t)
+
 _fade = 1.0 - _fade_t
 
 CACHED_COMBINED_ALPHA = Image.fromarray(
