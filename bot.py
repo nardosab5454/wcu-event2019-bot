@@ -1,4 +1,3 @@
-
 import asyncio
 import logging
 import os
@@ -288,24 +287,25 @@ def detect_subject_bbox(
 
 
 # ==================================================
-# TEMPLATE OPENING
+# TEMPLATE OPENING (POSITIONING ONLY)
 # ==================================================
 
-def get_portrait_window(template: Image.Image):
+def get_portrait_bounds(template: Image.Image) -> Tuple[int, int, int, int]:
+    """
+    Find the bounding box of the transparent opening INCLUDING the
+    semi-transparent gradient transition so the photo sits cleanly
+    behind the entire fade without any hard mask cutoff.
+    """
 
-    alpha = np.asarray(
-        template.getchannel("A")
-    )
+    alpha = np.asarray(template.getchannel("A"))
 
-    transparent = (
-        alpha < 16
-    ).astype(np.uint8)
+    # Use alpha < 250 so both fully transparent pixels and the
+    # semi-transparent gradient area are included in the bounding box.
+    opening_region = (alpha < 250).astype(np.uint8)
 
-    count, labels, stats, _ = (
-        cv2.connectedComponentsWithStats(
-            transparent,
-            connectivity=8,
-        )
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(
+        opening_region,
+        connectivity=8,
     )
 
     if count <= 1:
@@ -317,11 +317,7 @@ def get_portrait_window(template: Image.Image):
         np.argmax(stats[1:, cv2.CC_STAT_AREA])
     )
 
-    opening_mask = (
-        labels == largest_label
-    ).astype(np.uint8) * 255
-
-    ys, xs = np.where(opening_mask > 0)
+    ys, xs = np.where(labels == largest_label)
 
     if len(xs) == 0:
         raise RuntimeError(
@@ -335,8 +331,7 @@ def get_portrait_window(template: Image.Image):
         int(ys.max()) + 1,
     )
 
-    return bounds, Image.fromarray(opening_mask, mode="L")
-
+    return bounds
 
 
 # ==================================================
@@ -346,20 +341,14 @@ def get_portrait_window(template: Image.Image):
 # Load the original template once and reuse it for every poster.
 CACHED_TEMPLATE = Image.open(TEMPLATE_PATH).convert("RGBA")
 
-# Detect the transparent portrait opening once.
-CACHED_OPENING_BOUNDS, CACHED_OPENING_MASK = get_portrait_window(
-    CACHED_TEMPLATE
-)
+# Detect only the bounding box for positioning the photo.
+# Do NOT create or apply a binary alpha mask to the photo.
+CACHED_OPENING_BOUNDS = get_portrait_bounds(CACHED_TEMPLATE)
 
 _x1, _y1, _x2, _y2 = CACHED_OPENING_BOUNDS
 
-# Preserve the template's original alpha mask exactly.
-# Do NOT apply an additional generated fade here: the template artwork
-# already contains the intended soft gradient and turquoise transition.
-CACHED_COMBINED_ALPHA = CACHED_OPENING_MASK.copy()
-
 logger.info(
-    "Poster template cached: %s x %s; opening: %s x %s",
+    "Poster template cached: %s x %s; opening bounds: %s x %s",
     CACHED_TEMPLATE.width,
     CACHED_TEMPLATE.height,
     _x2 - _x1,
@@ -478,7 +467,7 @@ def crop_around_subject(
 # ==================================================
 
 def create_poster(photo_bytes: bytes) -> BytesIO:
-    """Create a poster using cached template data and a fast center crop."""
+    """Create a poster by placing the photo directly behind the template."""
 
     started_at = time.perf_counter()
     logger.info("Starting fast poster generation.")
@@ -501,14 +490,15 @@ def create_poster(photo_bytes: bytes) -> BytesIO:
         margin=0.18,
     )
 
+    # Place the opaque photo behind the template with NO alpha mask modification.
     photo_layer = Image.new(
         "RGBA",
         CACHED_TEMPLATE.size,
         (0, 0, 0, 0),
     )
     photo_layer.paste(fitted_photo.convert("RGBA"), (x1, y1))
-    photo_layer.putalpha(CACHED_COMBINED_ALPHA)
 
+    # The template sits on top, preserving its exact original fine gradient.
     result = Image.alpha_composite(photo_layer, CACHED_TEMPLATE)
     final_image = result.convert("RGB")
 
@@ -524,7 +514,10 @@ def create_poster(photo_bytes: bytes) -> BytesIO:
     output.seek(0)
     output.name = "poster.jpg"
 
-    logger.info("Poster generation completed in %.2f seconds.", time.perf_counter() - started_at)
+    logger.info(
+        "Poster generation completed in %.2f seconds.",
+        time.perf_counter() - started_at,
+    )
     return output
 
 
@@ -541,8 +534,7 @@ async def start(
 
     if message:
         await message.reply_text(
-            "Welcome! Send me a photo and I'll make a poster for you. "
-            
+            "Welcome! Send me a photo and I'll make a poster for you."
         )
 
 
@@ -770,7 +762,7 @@ async def handle_image(
                 f"Details: {group_method}"
             )
 
-    except (UnidentifiedImageError, OSError, ValueError) as exc:
+    except (UnidentifiedImageError, OSError, ValueError):
 
         logger.exception("Invalid or unreadable image.")
 
