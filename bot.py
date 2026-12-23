@@ -352,15 +352,21 @@ _opening_array = np.asarray(CACHED_OPENING_MASK, dtype=np.float32)
 _yy = np.arange(CACHED_TEMPLATE.height, dtype=np.float32)[:, None]
 _relative_y = (_yy - _y1) / max(1, _y2 - _y1)
 
-_fade_start = 0.68
-_fade_end = 0.98
-_fade = np.clip(
-    (_fade_end - _relative_y) / (_fade_end - _fade_start),
+# Blend the photo into the template over a longer, softer region.
+# The old linear fade began too low and could look like a sharp band.
+_fade_start = 0.46
+_fade_end = 1.00
+
+# Normalize the fade position to 0..1.
+_fade_t = np.clip(
+    (_relative_y - _fade_start) / (_fade_end - _fade_start),
     0.0,
     1.0,
 )
-_fade = np.where(_relative_y <= _fade_start, 1.0, _fade)
-_fade = np.where(_relative_y >= _fade_end, 0.0, _fade)
+
+# Smoothstep easing: gradual start and gradual finish (no abrupt slope).
+_fade_t = _fade_t * _fade_t * (3.0 - 2.0 * _fade_t)
+_fade = 1.0 - _fade_t
 
 CACHED_COMBINED_ALPHA = Image.fromarray(
     np.clip(_opening_array * _fade, 0, 255).astype(np.uint8),
